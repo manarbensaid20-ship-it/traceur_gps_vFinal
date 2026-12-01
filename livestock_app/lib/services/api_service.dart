@@ -1,6 +1,7 @@
 
 import 'dart:convert';
-
+import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'auth_service.dart';
 
@@ -27,14 +28,31 @@ class ApiService {
   }
 
   Future<dynamic> get(String endpoint) async {
+  final url = Uri.parse('$baseUrl$endpoint');
+
+  debugPrint('🌐 GET REQUEST: $url');
+
+  try {
     final response = await http.get(
-      Uri.parse('$baseUrl$endpoint'),
+      url,
       headers: await _headers(),
+    ).timeout(
+      const Duration(seconds: 15),
     );
 
-    return _handleResponse(response);
-  }
+    debugPrint('🌐 RESPONSE STATUS: ${response.statusCode}');
+    debugPrint('🌐 RESPONSE BODY: ${response.body}');
 
+    return _handleResponse(response);
+
+  } on TimeoutException {
+    debugPrint('⏰ API REQUEST TIMEOUT: $url');
+    throw Exception('API request timeout after 15 seconds');
+  } catch (e) {
+    debugPrint('❌ API GET ERROR: $e');
+    rethrow;
+  }
+ }
   Future<dynamic> post(
     String endpoint,
     Map<String, dynamic> body,

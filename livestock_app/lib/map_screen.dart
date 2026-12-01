@@ -21,13 +21,17 @@ const List<Color> _zoneColors = [
 class MapScreen extends StatelessWidget {
   final List<dynamic> trackers;
   final List<dynamic> zones;
+  final String? zonesMessage;
   final List<dynamic> shepherds;
+  final ValueChanged<String>? onAnimalTap;
 
   const MapScreen({
     super.key,
     required this.trackers,
     required this.zones,
+    this.zonesMessage,
     this.shepherds = const [],
+    this.onAnimalTap,
   });
 
   double? _toDouble(dynamic value) {
@@ -77,44 +81,58 @@ class MapScreen extends StatelessWidget {
 
       final color = isAnomaly ? _red : (outsideZones ? _amber : _green);
 
+      
+      final trackerId = (tracker['tracker_id'] ?? '').toString();
+
       markers.add(
-        Marker(
-          point: point,
-          width: 85,
-          height: 65,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.pets, size: 30, color: color),
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 6,
-                  vertical: 2,
-                ),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(5),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withValues(alpha: 0.12),
-                      blurRadius: 4,
-                    ),
-                  ],
-                ),
-                child: Text(
-                  '${tracker['tracker_id'] ?? 'Unknown'}',
-                  style: const TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.bold,
-                    color: _navy,
-                  ),
-                ),
-              ),
-            ],
+           Marker(
+           point: point,
+           width: 85,
+           height: 65,
+           child: GestureDetector(
+           behavior: HitTestBehavior.opaque,
+           onTap: trackerId.trim().isEmpty
+            ? null
+            : () => onAnimalTap?.call(trackerId),
+         child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+           Icon(
+            Icons.pets,
+            size: 30,
+            color: color,
           ),
-        ),
-      );
-    }
+          Container(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 6,
+              vertical: 2,
+            ),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(5),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.12),
+                  blurRadius: 4,
+                ),
+              ],
+            ),
+            child: Text(
+              trackerId.isEmpty ? 'Unknown' : trackerId,
+              style: const TextStyle(
+                fontSize: 10,
+                fontWeight: FontWeight.bold,
+                color: _navy,
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  ),
+);
+
+    } // End of animal trackers loop
 
     // Display DBSCAN habitual grazing zones.
     for (final zone in zones) {
@@ -291,6 +309,28 @@ class MapScreen extends StatelessWidget {
             MarkerLayer(markers: markers),
           ],
         ),
+
+        // Why no zone is shown (not enough data, not linked animals...).
+        if (zones.isEmpty && zonesMessage != null)
+          Positioned(
+            top: 64,
+            right: 16,
+            left: 16,
+            child: Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFFF4E0),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                zonesMessage!,
+                style: const TextStyle(
+                  color: _navy,
+                  fontSize: 12,
+                ),
+              ),
+            ),
+          ),
 
         // Number of discovered zones.
         Positioned(

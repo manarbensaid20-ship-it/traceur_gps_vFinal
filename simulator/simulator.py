@@ -4,7 +4,7 @@ import paho.mqtt.client as mqtt
 
 BROKER, PORT = "localhost", 1884
 CENTERS = [(36.9541, 8.7580), (36.9565, 8.7615)]   # 2 habitual zones, ~400 m apart
-TRACKERS = ["T001", "T002", "T003"]
+TRACKERS = ["T001", "T002", "T003", "T005"]
 
 class Cow:
     def __init__(self, tid):

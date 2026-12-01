@@ -1052,6 +1052,30 @@ class _MiniFact extends StatelessWidget {
 // DETAIL SHEET
 // ============================================================
 
+Future<void> showAnimalDetailsFromMap(
+  BuildContext context,
+  Map<String, dynamic> animal,
+) async {
+  await showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    backgroundColor: Colors.white,
+    constraints: const BoxConstraints(maxWidth: 620),
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(
+        top: Radius.circular(20),
+      ),
+    ),
+    builder: (sheetContext) => _AnimalDetailSheet(
+      animal: animal,
+      canEdit: false,
+      onEdit: () {},
+      onDelete: () {},
+    ),
+  );
+}
+
 class _AnimalDetailSheet extends StatelessWidget {
   final Map<String, dynamic> animal;
   final bool canEdit;
@@ -1284,6 +1308,7 @@ class _AnimalFormSheetState extends State<_AnimalFormSheet> {
   bool saving = false;
   String? nameError;
   String? tagError;
+  String? trackerError;
   String? weightError;
   String? formError;
 
@@ -1351,19 +1376,28 @@ class _AnimalFormSheetState extends State<_AnimalFormSheet> {
   Future<void> save() async {
     final name = nameController.text.trim();
     final tag = tagController.text.trim();
+    final tracker = trackerController.text.trim();
     final weightText = weightController.text.trim().replaceAll(',', '.');
     final weight = weightText.isEmpty ? null : double.tryParse(weightText);
 
     setState(() {
       nameError = name.isEmpty ? 'Please enter a name.' : null;
       tagError = tag.isEmpty ? 'Please enter a tag number.' : null;
+      trackerError = tracker.isEmpty
+         ? 'Please enter a GPS tracker ID.'
+         : null;
       weightError = (weightText.isNotEmpty && (weight == null || weight <= 0))
           ? 'Enter a valid weight.'
           : null;
       formError = null;
     });
 
-    if (nameError != null || tagError != null || weightError != null) return;
+    if (nameError != null ||
+    tagError != null ||
+    weightError != null ||
+    trackerError != null) {
+    return;
+}
 
     setState(() => saving = true);
 
@@ -1376,7 +1410,7 @@ class _AnimalFormSheetState extends State<_AnimalFormSheet> {
       'birth_date': birthDate == null ? null : _formatDate(birthDate!),
       'weight_kg': weight,
       'status': status,
-      'tracker_id': trackerController.text.trim(),
+      'tracker_id': tracker,
       'notes': notesController.text.trim(),
     };
 
@@ -1681,13 +1715,20 @@ class _AnimalFormSheetState extends State<_AnimalFormSheet> {
             ),
             const SizedBox(height: 16),
             TextField(
-              controller: trackerController,
-              decoration: _decoration(
-                'GPS tracker ID (optional)',
-                icon: Icons.gps_fixed,
-                hint: 'e.g. COW-001',
-              ),
-            ),
+               controller: trackerController,
+               textCapitalization: TextCapitalization.characters,
+               decoration: _decoration(
+               'GPS tracker ID *',
+               icon: Icons.gps_fixed,
+               hint: 'e.g. T004',
+               errorText: trackerError,
+             ),
+            onChanged: (_) {
+               if (trackerError != null) {
+               setState(() => trackerError = null);
+              }
+            },
+   ),
             const SizedBox(height: 14),
             TextField(
               controller: notesController,

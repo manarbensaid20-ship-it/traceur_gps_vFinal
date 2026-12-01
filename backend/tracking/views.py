@@ -7,6 +7,7 @@ import numpy as np
 from sklearn.cluster import DBSCAN
 
 from django.conf import settings
+from django.core.cache import cache
 from django.db import transaction
 from django.utils import timezone
 
@@ -186,6 +187,9 @@ def check_anomalies(data):
 
     created_alerts = []
     owner = animal.owner
+
+    # Make sure zones exist so the geofence works without the app open.
+    ensure_zones_for_geofence(owner)
 
     # Geofence: a point is inside if it falls within at least one active
     # automatically generated grazing zone belonging to this owner.
@@ -367,7 +371,141 @@ class AlertsListView(APIView):
         )
 
 
+ZONE_REFRESH_MINUTES = 10
+ZONE_AUTODETECT_GATE_SECONDS = 60
+
+
+def _serialize_zone(zone, index):
+    return {
+        'id': zone.id,
+        'cluster_id': index,
+        'label': zone.name,
+        'center_lat': zone.center_lat,
+        'center_lon': zone.center_lon,
+        'radius_m': zone.radius_m,
+        'point_count': zone.point_count,
+    }
+
+
+def detect_zones_for_owner(owner):
+    """
+    Run DBSCAN on the owner's telemetry and store the resulting zones.
+
+    Existing active zones are replaced only when DBSCAN finds at least one
+    cluster, so the geofence never loses its zones because of a bad batch of
+    readings. Returns (status, extra) where status is 'success',
+    'insufficient_data' or 'no_clusters'.
+    """
+    tracker_ids = list(
+        Animal.objects.filter(owner=owner)
+        .exclude(tracker_id='')
+        .values_list('tracker_id', flat=True)
+    )
+    if not tracker_ids:
+        return 'insufficient_data', {
+            'message': (
+                'No animal has a tracker_id yet. Register your animals '
+                'with their tracker (e.g. T001) first.'
+            ),
+            'points': 0,
+        }
+
+    readings = list(
+        Telemetry.objects.filter(
+            tracker_id__in=tracker_ids
+        ).order_by('ts').values_list('lat', 'lon')
+    )
+    coordinates = np.asarray(readings, dtype=float).reshape(-1, 2)
+    coordinates = coordinates[np.isfinite(coordinates).all(axis=1)]
+
+    if len(coordinates) < DBSCAN_MIN_SAMPLES:
+        return 'insufficient_data', {
+            'message': (
+                f'At least {DBSCAN_MIN_SAMPLES} GPS readings are '
+                'required to detect grazing zones.'
+            ),
+            'points': int(len(coordinates)),
+        }
+
+    labels = DBSCAN(
+        eps=DBSCAN_EPS_METERS / EARTH_RADIUS_METERS,
+        min_samples=DBSCAN_MIN_SAMPLES,
+        metric='haversine',
+        algorithm='ball_tree',
+    ).fit_predict(np.radians(coordinates))
+
+    detected = []
+    for label in sorted(set(labels)):
+        if label == -1:
+            continue
+
+        cluster = coordinates[labels == label]
+        center_lat = float(np.mean(cluster[:, 0]))
+        center_lon = float(np.mean(cluster[:, 1]))
+        distances = np.asarray([
+            calculate_distance_meters(
+                point[0], point[1], center_lat, center_lon
+            )
+            for point in cluster
+        ])
+        detected.append({
+            'center_lat': center_lat,
+            'center_lon': center_lon,
+            'radius_m': max(25.0, float(np.percentile(distances, 95)) + 15.0),
+            'point_count': int(len(cluster)),
+        })
+
+    extra = {
+        'points': int(len(coordinates)),
+        'noise_points': int(np.sum(labels == -1)),
+    }
+
+    if not detected:
+        extra['message'] = (
+            'GPS readings are too spread out to form a grazing zone yet.'
+        )
+        return 'no_clusters', extra
+
+    with transaction.atomic():
+        GrazingZone.objects.filter(
+            owner=owner, is_active=True
+        ).update(is_active=False)
+
+        for index, zone in enumerate(detected, start=1):
+            GrazingZone.objects.create(
+                owner=owner,
+                name=f'Zone de pâturage {index}',
+                is_active=True,
+                **zone,
+            )
+
+    return 'success', extra
+
+
+def ensure_zones_for_geofence(owner):
+    """
+    Called while ingesting telemetry: if the owner has no active zone yet,
+    try to detect one (at most once per minute) so the geofence works
+    without anyone having to open the app first.
+    """
+    if GrazingZone.objects.filter(owner=owner, is_active=True).exists():
+        return
+    if not cache.add(
+        f'zone-autodetect-{owner.pk}', 1, ZONE_AUTODETECT_GATE_SECONDS
+    ):
+        return
+    detect_zones_for_owner(owner)
+
+
 class DBSCANClusteringView(APIView):
+    """
+    Returns the owner's active grazing zones.
+
+    Zones are stored in the database and shared with the geofence, so a
+    GET no longer rewrites them every call: they are recomputed only when
+    none exist, when they are older than ZONE_REFRESH_MINUTES, or when
+    ?refresh=1 is passed.
+    """
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
@@ -378,100 +516,38 @@ class DBSCANClusteringView(APIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        tracker_ids = list(
-            Animal.objects.filter(owner=farm_owner)
-            .exclude(tracker_id='')
-            .values_list('tracker_id', flat=True)
+        active = list(
+            GrazingZone.objects.filter(owner=farm_owner, is_active=True)
         )
-        readings = list(
-            Telemetry.objects.filter(
-                tracker_id__in=tracker_ids
-            ).order_by('ts').values_list('lat', 'lon')
+        stale_after = timezone.now() - timedelta(minutes=ZONE_REFRESH_MINUTES)
+        needs_refresh = (
+            not active
+            or request.query_params.get('refresh') == '1'
+            or min(z.updated_at for z in active) < stale_after
         )
 
-        if len(readings) < DBSCAN_MIN_SAMPLES:
-            return Response({
-                'status': 'insufficient_data',
-                'message': (
-                    f'At least {DBSCAN_MIN_SAMPLES} GPS readings are '
-                    'required to detect grazing zones.'
-                ),
-                'points': len(readings),
-                'zones': [],
-            })
-
-        coordinates = np.asarray(readings, dtype=float)
-        valid = np.isfinite(coordinates).all(axis=1)
-        coordinates = coordinates[valid]
-
-        if len(coordinates) < DBSCAN_MIN_SAMPLES:
-            return Response({
-                'status': 'insufficient_data',
-                'message': 'Not enough valid GPS coordinates.',
-                'points': len(coordinates),
-                'zones': [],
-            })
-
-        radians = np.radians(coordinates)
-        model = DBSCAN(
-            eps=DBSCAN_EPS_METERS / EARTH_RADIUS_METERS,
-            min_samples=DBSCAN_MIN_SAMPLES,
-            metric='haversine',
-            algorithm='ball_tree',
-        )
-        labels = model.fit_predict(radians)
-
-        detected = []
-        for label in sorted(set(labels)):
-            if label == -1:
-                continue
-
-            cluster = coordinates[labels == label]
-            center_lat = float(np.mean(cluster[:, 0]))
-            center_lon = float(np.mean(cluster[:, 1]))
-            distances = np.asarray([
-                calculate_distance_meters(
-                    point[0], point[1], center_lat, center_lon
-                )
-                for point in cluster
-            ])
-            radius_m = max(
-                25.0,
-                float(np.percentile(distances, 95)) + 15.0,
+        result_status = 'success'
+        extra = {}
+        if needs_refresh:
+            result_status, extra = detect_zones_for_owner(farm_owner)
+            active = list(
+                GrazingZone.objects.filter(owner=farm_owner, is_active=True)
             )
-            detected.append({
-                'center_lat': center_lat,
-                'center_lon': center_lon,
-                'radius_m': radius_m,
-                'point_count': int(len(cluster)),
-            })
 
-        # Replace the owner's active automatically detected zones atomically.
-        with transaction.atomic():
-            GrazingZone.objects.filter(
-                owner=farm_owner,
-                is_active=True,
-            ).update(is_active=False)
-
-            for index, zone in enumerate(detected, start=1):
-                GrazingZone.objects.create(
-                    owner=farm_owner,
-                    name=f'Zone de pâturage {index}',
-                    center_lat=zone['center_lat'],
-                    center_lon=zone['center_lon'],
-                    radius_m=zone['radius_m'],
-                    point_count=zone['point_count'],
-                    is_active=True,
-                )
+        # Old zones are kept when a refresh finds nothing new.
+        if active and result_status != 'success':
+            result_status = 'success'
 
         return Response({
-            'status': 'success',
+            'status': result_status,
             'algorithm': 'DBSCAN',
             'eps_meters': DBSCAN_EPS_METERS,
             'min_samples': DBSCAN_MIN_SAMPLES,
-            'total_points': int(len(coordinates)),
-            'noise_points': int(np.sum(labels == -1)),
-            'zones': detected,
+            'zones': [
+                _serialize_zone(zone, index)
+                for index, zone in enumerate(active, start=1)
+            ],
+            **extra,
         })
 
 

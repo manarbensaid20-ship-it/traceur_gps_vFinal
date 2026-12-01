@@ -78,19 +78,62 @@ class AnimalSerializer(serializers.ModelSerializer):
             )
         return value
 
+    
     def validate(self, attrs):
-        # The owner is set by the view, so the unique (owner, tag) rule is
-        # checked here to return a clean 400 instead of a database error.
         request = self.context.get('request')
-        owner = self.context.get('owner') or (request.user if request else None)
+        owner = self.context.get('owner') or (
+            request.user if request else None
+        )
+
+        # Check unique animal tag per owner.
         tag = attrs.get('tag_number')
 
         if owner is not None and tag is not None:
-            clash = Animal.objects.filter(owner=owner, tag_number=tag)
+            clash = Animal.objects.filter(
+                owner=owner,
+                tag_number=tag,
+            )
             if self.instance is not None:
                 clash = clash.exclude(pk=self.instance.pk)
+
             if clash.exists():
-                raise serializers.ValidationError(
-                    {'tag_number': 'This tag number is already used.'}
+                raise serializers.ValidationError({
+                    'tag_number': 'This tag number is already used.'
+                })
+
+        # GPS tracker is mandatory when creating an animal.
+        tracker = attrs.get('tracker_id')
+
+        if self.instance is None and tracker is None:
+            raise serializers.ValidationError({
+                'tracker_id': 'Please enter a GPS tracker ID.'
+            })
+
+        if tracker is not None:
+            tracker = tracker.strip()
+
+            if not tracker:
+                raise serializers.ValidationError({
+                    'tracker_id': 'GPS tracker ID is required.'
+                })
+
+            attrs['tracker_id'] = tracker
+
+            # Prevent assigning the same tracker to two animals
+            # belonging to the same farm owner.
+            if owner is not None:
+                clash = Animal.objects.filter(
+                    owner=owner,
+                    tracker_id__iexact=tracker,
                 )
+
+                if self.instance is not None:
+                    clash = clash.exclude(pk=self.instance.pk)
+
+                if clash.exists():
+                    raise serializers.ValidationError({
+                        'tracker_id': 'This GPS tracker is already assigned.'
+                    })
+
         return attrs
+

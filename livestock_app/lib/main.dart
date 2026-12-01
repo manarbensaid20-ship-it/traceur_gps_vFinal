@@ -773,6 +773,7 @@ class _DashboardPageState extends State<DashboardPage> {
 
 
   bool zonesRefreshing = false;
+  String? zonesMessage;
 
   bool shepherdsRefreshing = false;
 
@@ -834,7 +835,7 @@ class _DashboardPageState extends State<DashboardPage> {
   }
 
   refreshTimer = Timer.periodic(
-    const Duration(seconds: 5),
+    const Duration(seconds: 10),
     (_) {
       fetchTrackers();
       fetchZones();
@@ -857,87 +858,7 @@ class _DashboardPageState extends State<DashboardPage> {
     super.dispose();
 
   }
-
-
-
-  Future<void> fetchTrackers({bool showLoading = false}) async {
-
-    if (refreshing) return;
-
-
-
-    refreshing = true;
-
-
-
-    if (showLoading && mounted) {
-
-      setState(() {
-
-        loading = true;
-
-        error = null;
-
-      });
-
-    }
-
-
-
-    try {
-
-      final data = await apiService.get(
-
-        '/api/analytics/anomalies/',
-
-      ) as Map<String, dynamic>;
-
-
-
-      if (!mounted) return;
-
-
-
-      setState(() {
-
-        trackers = data['results'] ?? [];
-
-        connected = true;
-
-        loading = false;
-
-        error = null;
-
-        lastUpdated = DateTime.now();
-
-      });
-
-    } catch (e) {
-
-      if (!mounted) return;
-
-
-
-      setState(() {
-
-        connected = false;
-
-        loading = false;
-
-        error = e.toString();
-
-      });
-
-    } finally {
-
-      refreshing = false;
-
-    }
-
-  }
-
-
- Future<void> fetchZones() async {
+  Future<void> fetchZones() async {
   if (zonesRefreshing) return;
 
   zonesRefreshing = true;
@@ -948,23 +869,112 @@ class _DashboardPageState extends State<DashboardPage> {
     ) as Map<String, dynamic>;
 
     debugPrint('===== DBSCAN ZONES DEBUG =====');
-    debugPrint('API URL: ${apiService.baseUrl}');
     debugPrint('Zones response: $data');
-    debugPrint(
-      'Zones count: ${(data['zones'] as List?)?.length ?? 0}',
-    );
 
     if (!mounted) return;
 
     setState(() {
       zones = data['zones'] ?? [];
+
+      zonesMessage = zones.isEmpty
+          ? (data['message']?.toString() ??
+              'No grazing zone detected yet.')
+          : null;
     });
   } catch (e) {
-    debugPrint('Could not load grazing zones: $e');
+    debugPrint('❌ ZONES ERROR: $e');
+
+    if (mounted) {
+      setState(() {
+        zonesMessage = 'Could not load grazing zones.';
+      });
+    }
   } finally {
     zonesRefreshing = false;
   }
+ }
+
+ 
+Future<void> fetchTrackers({bool showLoading = false}) async {
+  debugPrint('🐄 FETCH LATEST TRACKERS');
+
+  if (refreshing) {
+    debugPrint('⚠️ ALREADY REFRESHING');
+    return;
+  }
+
+  refreshing = true;
+
+  if (showLoading && mounted) {
+    setState(() {
+      loading = true;
+      error = null;
+    });
+  }
+
+  try {
+    final response = await apiService.get(
+      '/api/trackers/latest/',
+    );
+
+    debugPrint('🐄 LATEST TRACKERS RESPONSE: $response');
+
+    if (response is! List) {
+      throw Exception('Invalid latest trackers response');
+    }
+
+    final validTrackers = response.where((item) {
+      if (item is! Map) return false;
+
+      final lat = double.tryParse('${item['lat']}');
+      final lon = double.tryParse('${item['lon']}');
+
+      return lat != null &&
+          lon != null &&
+          lat.isFinite &&
+          lon.isFinite &&
+          lat >= -90 &&
+          lat <= 90 &&
+          lon >= -180 &&
+          lon <= 180;
+    }).map((item) {
+      return <String, dynamic>{
+        ...Map<String, dynamic>.from(item),
+        // LatestPositionsView does not run anomaly detection.
+        'is_anomaly': false,
+      };
+    }).toList();
+
+    debugPrint('🐄 VALID TRACKERS COUNT: ${validTrackers.length}');
+
+    if (!mounted) return;
+
+    setState(() {
+      trackers = validTrackers;
+      connected = true;
+      loading = false;
+      error = null;
+      lastUpdated = DateTime.now();
+    });
+
+  } catch (e, stackTrace) {
+    debugPrint('❌ LATEST TRACKERS ERROR: $e');
+    debugPrint('$stackTrace');
+
+    if (mounted) {
+      setState(() {
+        connected = false;
+        loading = false;
+        error = e.toString();
+      });
+    }
+  } finally {
+    refreshing = false;
+    debugPrint('✅ TRACKERS REFRESH FINISHED');
+  }
 }
+
+
 
 
 
@@ -1242,11 +1252,67 @@ class _DashboardPageState extends State<DashboardPage> {
                       child: loading
                           ? const Center(child: CircularProgressIndicator())
                           : page == 1
-                              ? MapScreen(
-                                  trackers: trackers,
-                                  zones: zones,
-                                  shepherds: shepherds,
-                                )
+
+? MapScreen(
+    trackers: trackers,
+    zones: zones,
+    zonesMessage: zonesMessage,
+    shepherds: shepherds,
+
+    onAnimalTap: (trackerId) async {
+      try {
+        final data = await apiService.get('/api/animals/');
+
+        if (!context.mounted) return;
+
+        if (data is! List) {
+          throw Exception('Invalid animals response');
+        }
+
+        Map<String, dynamic>? selectedAnimal;
+
+        for (final item in data) {
+          if (item is! Map) continue;
+
+          final animal = Map<String, dynamic>.from(item);
+
+          final animalTrackerId =
+              (animal['tracker_id'] ?? '').toString().trim();
+
+          if (animalTrackerId == trackerId.trim()) {
+            selectedAnimal = animal;
+            break;
+          }
+        }
+
+        if (selectedAnimal == null) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                'No animal found for tracker: $trackerId',
+              ),
+            ),
+          );
+          return;
+        }
+
+        await showAnimalDetailsFromMap(
+          context,
+          selectedAnimal,
+        );
+      } catch (e) {
+        if (!context.mounted) return;
+
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Could not load animal details: $e'),
+          ),
+        );
+      }
+    },
+  )
+
+                              
                               : page == 2
                                   ? AlertsScreen(apiService: apiService)
                                   : page == 3
