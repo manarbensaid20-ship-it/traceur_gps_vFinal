@@ -16,7 +16,16 @@ const double CENTER_LON = 8.7560;
 #define GPS_TX_PIN 2
 
 // Identifiant de l'animal (un ID différent par carte)
-#define ANIMAL_ID "T001"
+#define ANIMAL_COUNT 4
+
+const char* ANIMAL_IDS[ANIMAL_COUNT] = {
+  "T001",
+  "T002",
+  "T003",
+  "T005"
+};
+
+int currentAnimal = 0;
 
 // Heltec WiFi LoRa 32 V3 - SX1262
 #define LORA_NSS   8
@@ -145,7 +154,7 @@ void sendTelemetry() {
   snprintf(packet, sizeof(packet),
     "{\"tracker_id\":\"%s\",\"lat\":%.6f,\"lon\":%.6f,"
     "\"speed\":%.2f,\"activity\":%.2f,\"battery\":%d}",
-    ANIMAL_ID, lat, lon, speed, activity, (int)battery);
+   ANIMAL_IDS[currentAnimal], lat, lon, speed, activity, (int)battery);
 
   Serial.print("TX: ");
   Serial.println(packet);
@@ -169,5 +178,13 @@ void loop() {
   if (millis() - lastSend >= SEND_INTERVAL) {
     lastSend = millis();
     sendTelemetry();
-  }
+
+#if SIMULATE_GPS
+    currentAnimal++;
+
+    if (currentAnimal >= ANIMAL_COUNT) {
+        currentAnimal = 0;
+    }
+#endif
+}
 }
