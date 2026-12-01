@@ -1,0 +1,136 @@
+[
+    {
+        "id": "tab1",
+        "type": "tab",
+        "label": "Telemetry Pipeline",
+        "disabled": false,
+        "info": ""
+    },
+    {
+        "id": "broker1",
+        "type": "mqtt-broker",
+        "name": "Mosquitto",
+        "broker": "Mosquitto",
+        "port": "1883",
+        "clientid": "",
+        "autoConnect": true,
+        "usetls": false,
+        "protocolVersion": "4",
+        "keepalive": "60",
+        "cleansession": true,
+        "autoUnsubscribe": true,
+        "birthTopic": "",
+        "birthQos": "0",
+        "birthPayload": "",
+        "birthMsg": {},
+        "closeTopic": "",
+        "closePayload": "",
+        "closeMsg": {},
+        "willTopic": "",
+        "willQos": "0",
+        "willPayload": "",
+        "willMsg": {},
+        "userProps": "",
+        "sessionExpiry": ""
+    },
+    {
+        "id": "mqtt_in_1",
+        "type": "mqtt in",
+        "z": "tab1",
+        "name": "livestock/+/uplink",
+        "topic": "livestock/+/uplink",
+        "qos": "1",
+        "datatype": "auto-detect",
+        "broker": "broker1",
+        "nl": false,
+        "rap": true,
+        "rh": 0,
+        "inputs": 0,
+        "x": 150,
+        "y": 140,
+        "wires": [
+            [
+                "1f0e31b4539bef28",
+                "val_func_1"
+            ]
+        ]
+    },
+    {
+        "id": "val_func_1",
+        "type": "function",
+        "z": "tab1",
+        "name": "validate & prepare",
+        "func": "\n// 1. Convert MQTT payload to JSON\nlet p;\n\ntry {\n    if (typeof msg.payload === \"string\") {\n        p = JSON.parse(msg.payload);\n    } else if (Buffer.isBuffer(msg.payload)) {\n        p = JSON.parse(msg.payload.toString());\n    } else {\n        p = msg.payload;\n    }\n} catch (err) {\n    node.error(\"Invalid JSON: \" + err.message, msg);\n    return null;\n}\n\n// 2. Check payload structure\nif (!p || typeof p !== \"object\" || Array.isArray(p)) {\n    node.warn(\"Payload must be a JSON object\");\n    return null;\n}\n\n// 3. Validate tracker ID\nif (!p.tracker_id || typeof p.tracker_id !== \"string\") {\n    node.warn(\"Invalid tracker_id\");\n    return null;\n}\n\n// 4. Validate timestamp\nif (!p.ts || isNaN(Date.parse(p.ts))) {\n    node.warn(\"Invalid timestamp\");\n    return null;\n}\n\n// 5. Validate GPS coordinates\nif (typeof p.lat !== \"number\" || p.lat < -90 || p.lat > 90) {\n    node.warn(\"Invalid latitude\");\n    return null;\n}\n\nif (typeof p.lon !== \"number\" || p.lon < -180 || p.lon > 180) {\n    node.warn(\"Invalid longitude\");\n    return null;\n}\n\n// 6. Validate speed\nif (typeof p.speed !== \"number\" || !Number.isFinite(p.speed) || p.speed < 0) {\n    node.warn(\"Invalid speed\");\n    return null;\n}\n\n// 7. Validate activity\nif (typeof p.activity !== \"number\" || !Number.isFinite(p.activity) || p.activity < 0 || p.activity > 1) {\n    node.warn(\"Invalid activity\");\n    return null;\n}\n\n// 8. Validate battery\nif (typeof p.battery !== \"number\" || !Number.isFinite(p.battery) || p.battery < 0 || p.battery > 100) {\n    node.warn(\"Invalid battery\");\n    return null;\n}\n\n// 9. Prepare HTTP request\nmsg.payload = p;\n\nmsg.headers = {\n    \"Content-Type\": \"application/json\",\n    \"X-API-Key\": env.get(\"INGEST_API_KEY\") || \"dev-ingest-key-123\"\n};\n\nreturn msg;\n",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 370,
+        "y": 140,
+        "wires": [
+            [
+                "http_out_1"
+            ]
+        ]
+    },
+    {
+        "id": "http_out_1",
+        "type": "http request",
+        "z": "tab1",
+        "name": "POST /api/telemetry/",
+        "method": "POST",
+        "ret": "obj",
+        "paytoqs": "ignore",
+        "url": "http://backend:8000/api/telemetry/",
+        "tls": "",
+        "persist": false,
+        "proxy": "",
+        "insecureHTTPParser": false,
+        "authType": "",
+        "senderr": false,
+        "headers": [],
+        "x": 610,
+        "y": 140,
+        "wires": [
+            [
+                "debug_1"
+            ]
+        ]
+    },
+    {
+        "id": "debug_1",
+        "type": "debug",
+        "z": "tab1",
+        "name": "ingest response",
+        "active": true,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": false,
+        "complete": "payload",
+        "targetType": "msg",
+        "statusVal": "",
+        "statusType": "auto",
+        "x": 840,
+        "y": 140,
+        "wires": []
+    },
+    {
+        "id": "1f0e31b4539bef28",
+        "type": "debug",
+        "z": "tab1",
+        "name": "debug 1",
+        "active": true,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": false,
+        "complete": "true",
+        "targetType": "full",
+        "statusVal": "",
+        "statusType": "auto",
+        "x": 260,
+        "y": 240,
+        "wires": []
+    }
+]

@@ -1,0 +1,360 @@
+﻿import hmac
+import math
+import os
+from datetime import timedelta
+
+import numpy as np
+from sklearn.cluster import DBSCAN
+
+from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
+
+from rest_framework.views import APIView
+from rest_framework.response import Response
+from rest_framework import status
+from rest_framework.permissions import AllowAny, IsAuthenticated
+
+from .ml import detect_anomaly
+from accounts.models import Profile
+from accounts.push_notifications import send_push_notification
+from .models import (
+    Telemetry,
+    Alert,
+    ShepherdLocation,
+    Animal,
+    GrazingZone,
+)
+from .serializers import (
+    TelemetrySerializer,
+    AlertSerializer,
+    ShepherdLocationSerializer,
+    AnimalSerializer,
+)
+
+
+# DBSCAN parameters. Coordinates are converted to radians because
+# DBSCAN uses the haversine metric.
+DBSCAN_EPS_METERS = 150.0
+DBSCAN_MIN_SAMPLES = 5
+EARTH_RADIUS_METERS = 6371000.0
+
+# Alert thresholds; adjust them to the actual tracker units if needed.
+RUSH_SPEED_THRESHOLD = 15.0
+LOW_BATTERY_THRESHOLD = 20.0
+ALERT_DEDUPE_MINUTES = 15
+
+
+def calculate_distance_meters(lat1, lon1, lat2, lon2):
+    """Return the great-circle distance between two GPS coordinates."""
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lambda = math.radians(lon2 - lon1)
+    a = (
+        math.sin(d_phi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2)
+        * math.sin(d_lambda / 2.0) ** 2
+    )
+    return 2.0 * EARTH_RADIUS_METERS * math.asin(math.sqrt(a))
+
+
+def get_farm_owner(user):
+    """Resolve an owner account for either an owner or their shepherd."""
+    try:
+        profile = Profile.objects.select_related('owner').get(user=user)
+    except Profile.DoesNotExist:
+        return None, False
+
+    if profile.role == Profile.Role.OWNER:
+        return user, True
+
+    if profile.role == Profile.Role.SHEPHERD and profile.owner_id:
+        return profile.owner, False
+
+    return None, False
+
+
+def _notify_owner_and_shepherds(owner, title, body, payload):
+    """Send an alert only to the animal owner's account and shepherds."""
+    recipients = [owner]
+    shepherd_ids = Profile.objects.filter(
+        role=Profile.Role.SHEPHERD,
+        owner=owner,
+    ).values_list('user_id', flat=True)
+
+    from django.contrib.auth import get_user_model
+    User = get_user_model()
+    recipients.extend(User.objects.filter(id__in=shepherd_ids))
+
+    # Avoid sending twice if data contains duplicate user references.
+    sent_ids = set()
+    for recipient in recipients:
+        if recipient.pk in sent_ids:
+            continue
+        sent_ids.add(recipient.pk)
+        try:
+            send_push_notification(
+                    recipient,
+                title,
+                body,
+                data=payload,
+            )
+        except Exception:
+            # Push delivery must not cause telemetry ingestion to fail.
+            pass
+
+
+def _create_alert_if_new(
+    tracker_id,
+    alert_type,
+    severity,
+    message,
+    lat,
+    lon,
+    ts,
+    owner=None,
+):
+    """Create one alert per tracker/type within the deduplication window."""
+    cutoff = timezone.now() - timedelta(minutes=ALERT_DEDUPE_MINUTES)
+    exists = Alert.objects.filter(
+        tracker_id=tracker_id,
+        alert_type=alert_type,
+        created_at__gte=cutoff,
+    ).exists()
+
+    if exists:
+        return None
+
+    alert = Alert.objects.create(
+                tracker_id=tracker_id,
+                alert_type=alert_type,
+                severity=severity,
+                message=message,
+                lat=lat,
+                lon=lon,
+                ts=ts,
+     )
+
+    if owner is not None:
+        _notify_owner_and_shepherds(
+            owner,
+            f'Livestock alert: {alert_type}',
+            message,
+            {
+                'type': alert_type,
+                'tracker_id': tracker_id,
+                'alert_id': alert.pk,
+            },
+        )
+    return alert
+
+
+def check_anomalies(data):
+    """
+    Check geofence and simple telemetry rules for one reading.
+    Isolation Forest is deliberately not used to generate grazing zones.
+    """
+    tracker_id = data['tracker_id']
+    ts = data['ts']
+    lat = float(data['lat'])
+    lon = float(data['lon'])
+
+    speed_value = data.get('speed')
+    activity_value = data.get('activity')
+    battery_value = data.get('battery')
+
+    speed = 0.0 if speed_value is None else float(speed_value)
+    activity = 0.0 if activity_value is None else float(activity_value)
+    battery = None if battery_value is None else float(battery_value)
+
+    # Only use a tracker if it is assigned unambiguously to one farm owner.
+    owner_ids = list(
+        Animal.objects.filter(
+            tracker_id=tracker_id
+        ).values_list('owner_id', flat=True).distinct()[:2]
+    )
+
+    animal = None
+    if len(owner_ids) == 1:
+        animal = Animal.objects.select_related('owner').filter(
+            tracker_id=tracker_id,
+            owner_id=owner_ids[0],
+        ).first()
+
+    if animal is None:
+        return []
+
+    created_alerts = []
+    owner = animal.owner
+
+    # Geofence: a point is inside if it falls within at least one active
+    # automatically generated grazing zone belonging to this owner.
+    zones = GrazingZone.objects.filter(owner=owner, is_active=True)
+    if zones.exists():
+        inside_any_zone = any(
+            calculate_distance_meters(
+                lat, lon, zone.center_lat, zone.center_lon
+            ) <= zone.radius_m
+            for zone in zones
+        )
+        if not inside_any_zone:
+            alert = _create_alert_if_new(
+                tracker_id,
+                'ESCAPE',
+                'HIGH',
+                f'{animal.name} is outside all registered grazing zones.',
+                lat, lon, ts, owner,
+            )
+            if alert:
+                created_alerts.append(alert)
+  # Behavioural rules. These are single-reading thresholds, so production
+    # deployments may add persistence/hysteresis to reduce false positives.
+    if speed > RUSH_SPEED_THRESHOLD:
+        alert = _create_alert_if_new(
+            tracker_id,
+            'RUSH',
+            'MEDIUM',
+            f'{animal.name} is moving unusually fast ({speed:.1f}).',
+            lat, lon, ts, owner,
+        )
+        if alert:
+            created_alerts.append(alert)
+
+    if speed <= 0.1 and activity <= 0.1:
+        alert = _create_alert_if_new(
+            tracker_id,
+            'STILL',
+            'LOW',
+            f'{animal.name} has reported no movement or activity.',
+            lat, lon, ts, owner,
+        )
+        if alert:
+            created_alerts.append(alert)
+
+    if battery is not None and battery <= LOW_BATTERY_THRESHOLD:
+        alert = _create_alert_if_new(
+            tracker_id,
+            'LOW_BATTERY',
+            'MEDIUM',
+            f'{animal.name} tracker battery is low ({battery:.1f}%).',
+            lat, lon, ts, owner,
+        )
+        if alert:
+            created_alerts.append(alert)
+
+    return created_alerts
+
+
+class HealthCheckView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        return Response({
+            'status': 'ok',
+            'service': 'tracking',
+            'timestamp': timezone.now(),
+        })
+
+
+class IngestTelemetryView(APIView):
+    """Receive telemetry from the MQTT/Node-RED bridge using an API key."""
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        expected_key = (
+            os.getenv('INGEST_API_KEY')
+            or getattr(settings, 'INGEST_API_KEY', '')
+        )
+        supplied_key = request.headers.get('X-API-Key', '')
+
+        if not expected_key or not supplied_key or not hmac.compare_digest(
+            str(supplied_key), str(expected_key)
+        ):
+            return Response(
+                {'error': 'Invalid or missing API key.'},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )               
+        serializer = TelemetrySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        telemetry = serializer.save()
+
+        try:
+            check_anomalies(serializer.data)
+        except Exception:
+            # Do not reject a valid telemetry record because an alert or
+            # push-notification subsystem temporarily failed.
+            import logging
+            logging.getLogger(__name__).exception(
+                'Anomaly processing failed for tracker %s',
+                telemetry.tracker_id,
+            )
+
+        return Response(
+            TelemetrySerializer(telemetry).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class LatestPositionsView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        farm_owner, _ = get_farm_owner(request.user)
+        if farm_owner is None:
+            return Response(
+                {'error': 'Farm account not found.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        tracker_ids = list(
+            Animal.objects.filter(
+                owner=farm_owner
+            ).exclude(
+                tracker_id=''
+            ).values_list('tracker_id', flat=True)
+        )
+
+        if not tracker_ids:
+            return Response([], status=status.HTTP_200_OK)
+
+        # PostgreSQL DISTINCT ON: latest telemetry row per tracker.
+        latest = (
+            Telemetry.objects.filter(tracker_id__in=tracker_ids)
+            .order_by('tracker_id', '-ts')
+            .distinct('tracker_id')
+        )
+        return Response(
+            TelemetrySerializer(latest, many=True).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class AlertsListView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        farm_owner, _ = get_farm_owner(request.user)
+        if farm_owner is None:
+            return Response(
+                {'error': 'Farm account not found.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        tracker_ids = Animal.objects.filter(
+            owner=farm_owner
+        ).exclude(tracker_id='').values_list('tracker_id', flat=True)
+
+        alerts = Alert.objects.filter(
+            tracker_id__in=tracker_ids
+        ).order_by('-created_at')
+
+        limit = request.query_params.get('limit')
+        if limit:
+            try:
+                alerts = alerts[:max(1, min(int(limit), 200))]
+            except (TypeError, ValueError):
+                return Response(
+                    {'error': 'limit must be an integer.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
